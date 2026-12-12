@@ -1,8 +1,13 @@
+
 import streamlit as st
+import re
 from pypdf import PdfReader
 from google import genai
-from google.genai import types
-import re
+
+
+# ---------------------------------
+# DAK RESUME AI CONFIGURATION
+# ---------------------------------
 
 st.set_page_config(
     page_title="DAK Resume AI | Danish Amir Khan",
@@ -10,165 +15,493 @@ st.set_page_config(
     layout="wide"
 )
 
+
+# ---------------------------------
+# MODERN UI STYLING
+# ---------------------------------
+
 st.markdown("""
 <style>
-.block-container {max-width: 1050px; padding-top: 2rem; padding-bottom: 4rem;}
-.brand {text-align:center; font-size:2.35rem; font-weight:800; margin-bottom:0;}
-.tagline {text-align:center; color:gray; margin-bottom:1.5rem;}
-.small-note {color:gray; font-size:0.85rem;}
+
+.block-container {
+    max-width: 1050px;
+    padding-top: 2rem;
+    padding-bottom: 4rem;
+}
+
+[data-testid="stSidebar"] {
+    border-right: 1px solid rgba(128,128,128,0.2);
+}
+
+.brand {
+    text-align: center;
+    font-size: 2.5rem;
+    font-weight: 800;
+    margin-bottom: 0;
+}
+
+.tagline {
+    text-align: center;
+    color: gray;
+    margin-bottom: 2rem;
+}
+
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown('<div class="brand">📄 DAK Resume AI</div>', unsafe_allow_html=True)
-st.markdown('<div class="tagline">Resume insights powered by AI · By Danish Amir Khan</div>', unsafe_allow_html=True)
 
-with st.sidebar:
-    st.title("✨ DAK Resume AI")
-    st.caption("Your AI-powered resume review tool")
-    st.divider()
-    st.write("**How it works**")
-    st.write("1. Upload a PDF resume")
-    st.write("2. Paste a job description")
-    st.write("3. Get an AI review and improvement plan")
-    st.divider()
-    st.caption("Powered by Google Gemini")
-    st.caption("Your resume is processed for this analysis and is not stored by this app.")
+# ---------------------------------
+# HEADER
+# ---------------------------------
+
+st.markdown(
+    '<div class="brand">📄 DAK Resume AI</div>',
+    unsafe_allow_html=True
+)
+
+st.markdown(
+    '<div class="tagline">'
+    'AI-Powered Resume Analyzer | By Danish Amir Khan'
+    '</div>',
+    unsafe_allow_html=True
+)
+
+
+# ---------------------------------
+# GEMINI CONFIGURATION
+# ---------------------------------
+
+@st.cache_resource
+def get_gemini_client():
+
+    api_key = st.secrets.get("GEMINI_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "GEMINI_API_KEY is missing from Streamlit Secrets."
+        )
+
+    return genai.Client(api_key=api_key)
+
+
+try:
+    client = get_gemini_client()
+
+except Exception as error:
+    st.error(
+        f"Gemini initialization error: "
+        f"{type(error).__name__}: {error}"
+    )
+    st.stop()
+
+
+# Read model name from Streamlit Secrets
+MODEL_NAME = st.secrets.get(
+    "GEMINI_MODEL",
+    "gemini-3.5-flash-lite"
+)
+
+
+# ---------------------------------
+# PDF TEXT EXTRACTION
+# ---------------------------------
 
 def extract_pdf_text(uploaded_file):
+
     reader = PdfReader(uploaded_file)
+
     pages = []
+
     for page in reader.pages:
-        pages.append(page.extract_text() or "")
+
+        text = page.extract_text() or ""
+
+        pages.append(text)
+
     return "\n".join(pages).strip()
 
-def simple_keyword_match(resume_text, job_text):
-    # A transparent keyword overlap estimate, not an official ATS score.
-    words = lambda s: set(re.findall(r"[a-zA-Z][a-zA-Z+#.]{1,}", s.lower()))
-    job_words = words(job_text)
-    resume_words = words(resume_text)
-    stop = {
-        "the","and","for","with","you","your","our","are","will","this","that",
-        "from","have","has","who","what","when","where","how","can","all","any",
-        "job","role","work","workings","years","year","into","their","they",
-        "about","using","use","ability","skills","experience","required",
-        "preferred","candidate","team","strong","good","plus"
+
+# ---------------------------------
+# KEYWORD MATCHING
+# ---------------------------------
+
+def keyword_analysis(resume_text, job_text):
+
+    def extract_words(text):
+
+        return set(
+            re.findall(
+                r"[a-zA-Z][a-zA-Z+#.]{1,}",
+                text.lower()
+            )
+        )
+
+    stop_words = {
+        "the", "and", "for", "with", "you",
+        "your", "our", "are", "will", "this",
+        "that", "from", "have", "has", "who",
+        "what", "when", "where", "how", "can",
+        "all", "any", "job", "role", "work",
+        "years", "year", "their", "they",
+        "about", "using", "use", "ability",
+        "skills", "experience", "required",
+        "preferred", "candidate", "team",
+        "strong", "good", "plus"
     }
-    keywords = job_words - stop
+
+    resume_words = extract_words(resume_text)
+
+    job_words = extract_words(job_text)
+
+    keywords = job_words - stop_words
+
     if not keywords:
-        return 0, []
-    matched = sorted(keywords & resume_words)
-    score = round(len(matched) / len(keywords) * 100)
-    missing = sorted(keywords - resume_words)
-    return min(score, 100), missing[:20]
+        return 0, [], []
 
-def get_ai_review(resume_text, job_text, api_key):
-    client = genai.Client(api_key=api_key)
+    matched = sorted(
+        keywords.intersection(resume_words)
+    )
+
+    missing = sorted(
+        keywords.difference(resume_words)
+    )
+
+    score = round(
+        len(matched) / len(keywords) * 100
+    )
+
+    return score, matched, missing
+
+
+# ---------------------------------
+# GEMINI AI RESUME REVIEW
+# ---------------------------------
+
+def get_ai_review(resume_text, job_text):
+
     prompt = f"""
-You are a careful resume reviewer. Review the resume against the job description.
-Be honest, specific, supportive, and concise. Do not invent qualifications or
-claim that a score guarantees ATS selection. Do not infer protected attributes.
+You are DAK Resume AI, a professional AI resume reviewer.
 
-Return these sections in Markdown:
-## Overall assessment
-## Strong points
-## Skills and keywords that appear to be missing
-## Experience and project improvements
-## Specific bullet-point rewrites
-## Suggested learning priorities
-## Final action checklist
+Analyze the candidate's resume against the provided job description.
 
-Only suggest edits supported by the candidate's actual information. If details
-are missing, use placeholders such as [add measurable result] rather than
-making up facts.
+Give honest, detailed, beginner-friendly and practical feedback.
 
-RESUME:
+Do not invent skills, qualifications, achievements or experience.
+
+Do not guarantee job selection or ATS success.
+
+Use the following format:
+
+## 1. Overall Resume Assessment
+
+Explain the resume's strengths and weaknesses.
+
+## 2. Technical Skills Analysis
+
+Identify relevant technical skills already present.
+
+## 3. Missing Skills and Keywords
+
+Identify relevant skills mentioned in the job description
+that are not clearly present in the resume.
+
+## 4. Project Analysis
+
+Explain how the candidate can improve project descriptions.
+
+## 5. Experience Analysis
+
+Review the candidate's experience and suggest improvements.
+
+## 6. Resume Improvement Suggestions
+
+Give specific actionable recommendations.
+
+## 7. Better Resume Bullet Points
+
+Rewrite suitable bullet points based only on the
+candidate's actual information.
+
+Use placeholders where measurable results are missing.
+
+## 8. Final Recommendations
+
+Provide a practical checklist.
+
+-------------------------
+CANDIDATE RESUME:
+-------------------------
+
 {resume_text[:18000]}
 
+-------------------------
 JOB DESCRIPTION:
+-------------------------
+
 {job_text[:10000]}
+
 """
+
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.3)
+        model=MODEL_NAME,
+        contents=prompt
     )
-    return response.text or "The AI returned an empty response. Please try again."
 
-left, right = st.columns([1, 1])
+    return response.text or "No response received from Gemini."
 
-with left:
-    st.subheader("1. Upload your resume")
+
+# ---------------------------------
+# SIDEBAR
+# ---------------------------------
+
+with st.sidebar:
+
+    st.title("✨ DAK Resume AI")
+
+    st.caption("By Danish Amir Khan")
+
+    st.divider()
+
+    st.write("### Features")
+
+    st.write("📄 Resume PDF scanning")
+
+    st.write("🎯 Job description matching")
+
+    st.write("🔍 Missing keyword detection")
+
+    st.write("🧠 AI resume feedback")
+
+    st.write("💡 Improvement suggestions")
+
+    st.divider()
+
+    st.caption("Powered by Google Gemini")
+
+    st.caption(f"Model: {MODEL_NAME}")
+
+
+# ---------------------------------
+# MAIN APPLICATION
+# ---------------------------------
+
+st.subheader("Analyze Your Resume")
+
+st.write(
+    "Upload your resume and paste a job description "
+    "to receive an AI-powered analysis."
+)
+
+col1, col2 = st.columns(2)
+
+with col1:
+
+    st.markdown("### 1. Upload Resume")
+
     resume_file = st.file_uploader(
-        "Choose a PDF resume",
-        type=["pdf"],
-        help="Use a text-based PDF. Scanned image-only PDFs may not extract correctly."
+        "Choose your PDF resume",
+        type=["pdf"]
     )
 
-with right:
-    st.subheader("2. Add the target job")
+
+with col2:
+
+    st.markdown("### 2. Job Description")
+
     job_description = st.text_area(
         "Paste the job description",
-        height=190,
-        placeholder="Paste the full job description here..."
+        height=200,
+        placeholder="Paste the complete job description here..."
     )
 
-st.info("For a meaningful comparison, include the complete job description. Your resume is sent to Google Gemini for AI analysis when you press Analyze.")
 
-if st.button("✨ Analyze My Resume", type="primary", use_container_width=True):
+st.info(
+    "For better results, provide the complete job description "
+    "and a readable, text-based PDF resume."
+)
+
+
+# ---------------------------------
+# ANALYZE BUTTON
+# ---------------------------------
+
+if st.button(
+    "✨ Analyze My Resume",
+    type="primary",
+    use_container_width=True
+):
+
     if resume_file is None:
-        st.error("Please upload your resume PDF first.")
+
+        st.error("Please upload your resume PDF.")
+
         st.stop()
+
+
     if not job_description.strip():
-        st.error("Please paste a job description first.")
+
+        st.error("Please enter a job description.")
+
         st.stop()
+
 
     try:
+
+        # Extract PDF text
+
         with st.spinner("Reading your resume..."):
+
             resume_text = extract_pdf_text(resume_file)
 
+
         if len(resume_text) < 80:
-            st.error("I couldn't extract enough text. Please upload a text-based PDF instead of a scanned image.")
+
+            st.error(
+                "Not enough text could be extracted. "
+                "Please upload a text-based PDF."
+            )
+
             st.stop()
 
-        api_key = st.secrets.get("GEMINI_API_KEY", "")
-        if not api_key:
-            st.error("Gemini API key is missing. Add GEMINI_API_KEY in Streamlit Cloud → Settings → Secrets.")
-            st.stop()
 
-        score, missing_keywords = simple_keyword_match(resume_text, job_description)
+        # Keyword analysis
 
-        with st.spinner("DAK Resume AI is reviewing your resume..."):
-            review = get_ai_review(resume_text, job_description, api_key)
+        with st.spinner("Analyzing resume keywords..."):
 
-        st.success("Your resume review is ready!")
+            score, matched, missing = keyword_analysis(
+                resume_text,
+                job_description
+            )
 
-        st.subheader("📊 Job-description keyword overlap")
-        metric_col1, metric_col2 = st.columns(2)
-        metric_col1.metric("Keyword overlap estimate", f"{score}%")
-        metric_col2.metric("Potential missing terms", len(missing_keywords))
 
-        st.caption("This is a simple keyword-overlap estimate, not a certified ATS score or a prediction of hiring success.")
+        # Gemini analysis
 
-        if missing_keywords:
-            st.markdown("**Terms not found in the resume text**")
-            st.write(", ".join(missing_keywords))
-            st.caption("Some terms may not be relevant. Only add skills you genuinely have.")
+        with st.spinner(
+            f"DAK Resume AI is analyzing using {MODEL_NAME}..."
+        ):
+
+            review = get_ai_review(
+                resume_text,
+                job_description
+            )
+
+
+        # ---------------------------------
+        # RESULTS
+        # ---------------------------------
+
+        st.success("Resume analysis completed!")
 
         st.divider()
-        st.subheader("🧠 AI Resume Review")
+
+        st.subheader("📊 Resume Analysis Dashboard")
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "Keyword Overlap",
+            f"{score}%"
+        )
+
+        col2.metric(
+            "Matched Keywords",
+            len(matched)
+        )
+
+        col3.metric(
+            "Potential Missing Keywords",
+            len(missing)
+        )
+
+
+        st.progress(score / 100)
+
+        st.caption(
+            "Keyword overlap is an estimate, not an official "
+            "ATS score or a prediction of hiring success."
+        )
+
+
+        # ---------------------------------
+        # MATCHED KEYWORDS
+        # ---------------------------------
+
+        st.subheader("✅ Matched Keywords")
+
+        if matched:
+
+            st.write(", ".join(matched))
+
+        else:
+
+            st.write("No matching keywords found.")
+
+
+        # ---------------------------------
+        # MISSING KEYWORDS
+        # ---------------------------------
+
+        st.subheader("⚠️ Potential Missing Keywords")
+
+        if missing:
+
+            st.write(", ".join(missing[:30]))
+
+            st.caption(
+                "Only add skills that you genuinely possess."
+            )
+
+        else:
+
+            st.success(
+                "No missing keywords detected by this simple comparison."
+            )
+
+
+        st.divider()
+
+
+        # ---------------------------------
+        # AI REVIEW
+        # ---------------------------------
+
+        st.subheader("🧠 DAK AI Resume Review")
+
         st.markdown(review)
 
+
+        # ---------------------------------
+        # DOWNLOAD REPORT
+        # ---------------------------------
+
         st.download_button(
-            "⬇️ Download review as Markdown",
+            label="⬇️ Download AI Review",
             data=review,
             file_name="DAK_Resume_AI_Review.md",
             mime="text/markdown",
             use_container_width=True
         )
 
-    except Exception as e:
-        st.error(f"Something went wrong: {type(e).__name__}: {e}")
-        st.caption("Check that your PDF is readable and your Gemini API key is configured correctly.")
+
+    except Exception as error:
+
+        st.error(
+            f"Something went wrong: "
+            f"{type(error).__name__}: {error}"
+        )
+
+
+# ---------------------------------
+# FOOTER
+# ---------------------------------
 
 st.divider()
-st.caption("DAK Resume AI is an assistance tool. Review all suggestions yourself. Never add skills, projects, or experience you do not actually have.")
+
+st.caption(
+    "© 2026 DAK Resume AI | Created by Danish Amir Khan"
+)
+
+st.caption(
+    "AI-generated suggestions should be reviewed before "
+    "making changes to your resume."
+)
